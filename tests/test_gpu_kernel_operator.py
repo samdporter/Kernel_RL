@@ -1,5 +1,6 @@
 """Tests for GPU kernel operator (PyTorch backend)."""
 
+import itertools
 import os
 import weakref
 
@@ -1581,10 +1582,52 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-def test_torch_backend_rejects_on_the_fly_weights():
-    geometry = ImageGeometry(voxel_num_x=6, voxel_num_y=5, voxel_num_z=4)
-    image = geometry.allocate(1.0)
-    op = get_kernel_operator(geometry, backend="torch", device="cpu", precompute_weights=False)
-    op.set_anatomical_image(image)
-    with pytest.raises(NotImplementedError):
-        op.direct(image)
+MPS_AVAILABLE = torch.backends.mps.is_available()
+
+ON_THE_FLY_DEVICES = [
+    pytest.param("cpu", id="cpu"),
+    pytest.param("mps", id="mps", marks=pytest.mark.skipif(not MPS_AVAILABLE, reason="MPS not available")),
+    pytest.param("cuda", id="cuda", marks=pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA not available")),
+]
+
+ON_THE_FLY_SETTINGS = [
+    dict(num_neighbours=n, use_mask=True, mask_k=k, normalize_kernel=normalize, distance_weighting=distance,
+         sigma_dist=2.0, hybrid=hybrid, sigma_anat=0.3, sigma_emission=0.4)
+    for n, k, normalize, distance, hybrid in itertools.product(
+        (3, 5), (7, 40), (True, False), (False, True), (False, True))
+]
+
+
+def _on_the_fly_images():
+    # continuous random anatomy, so float32 and float64 rank neighbours the same way
+    rng = np.random.default_rng(3)
+    geometry = ImageGeometry(voxel_num_x=8, voxel_num_y=7, voxel_num_z=6)
+    images = []
+    for offset in (0.0, 0.5, 0.0):
+        image = geometry.allocate()
+        image.fill(rng.random((6, 7, 8)).astype(np.float32) + offset)
+        images.append(image)
+    return geometry, images
+
+
+@pytest.mark.parametrize("device", ON_THE_FLY_DEVICES)
+@pytest.mark.parametrize("parameters", ON_THE_FLY_SETTINGS)
+def test_torch_on_the_fly_matches_numba(device, parameters):
+    geometry, (anatomy, x, y) = _on_the_fly_images()
+    numba_op = get_kernel_operator(geometry, backend="numba", precompute_weights=False, **parameters)
+    torch_op = get_kernel_operator(geometry, backend="torch", device=device, precompute_weights=False, **parameters)
+    for op in (numba_op, torch_op):
+        op.set_anatomical_image(anatomy)
+    np.testing.assert_allclose(torch_op.direct(x).as_array(), numba_op.direct(x).as_array(), rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(torch_op.adjoint(y).as_array(), numba_op.adjoint(y).as_array(), rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", ON_THE_FLY_DEVICES)
+def test_torch_on_the_fly_ties_keep_k_neighbours(device):
+    geometry = ImageGeometry(voxel_num_x=8, voxel_num_y=7, voxel_num_z=6)
+    anatomy = geometry.allocate(1.0)
+    x = geometry.allocate(1.0)
+    op = get_kernel_operator(geometry, backend="torch", device=device, precompute_weights=False,
+                             num_neighbours=3, use_mask=True, mask_k=7, normalize_kernel=False)
+    op.set_anatomical_image(anatomy)
+    np.testing.assert_allclose(op.direct(x).as_array(), 7.0)

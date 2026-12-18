@@ -83,7 +83,7 @@ Kernel parameters and their defaults (from `krl.DEFAULT_PARAMETERS`):
 | `recalc_mask` | `False` | Recompute the mask on every forward call |
 | `distance_weighting` | `False` | Add the distance-decay weight to the anatomical weight |
 | `hybrid` | `False` | Enable HKRL (emission-based weights) |
-| `precompute_weights` | `True` | Store the kernel weights (`False`: compute them on every application; numba backend only) |
+| `precompute_weights` | `True` | Store the kernel weights (`False`: compute them on every application) |
 
 By default the numba backend stores a weight and a neighbour index for every kept neighbour of every voxel, about
 12 bytes × `mask_k` per voxel (2.3 GB for 48 neighbours on a 200×200×100 grid). With `precompute_weights=False` it
@@ -92,6 +92,9 @@ memory does not depend on `mask_k` and large neighbourhoods become practical. Ti
 position in the window, so each voxel keeps exactly `mask_k` neighbours; the precomputed mask breaks them
 arbitrarily, so the two settings can differ where ties occur (for example in uniform or quantised regions of the
 anatomical image, and at the volume edge with distance weighting).
+The torch backend stores the mask indices on the host instead (2–4 bytes × `mask_k` per voxel); with
+`precompute_weights=False` it keeps the same per-voxel threshold on the device, and in float32 its neighbour
+sets can differ from the numba backend's where feature distances are nearly tied.
 
 **When to use:** when you have a co-registered anatomical image (e.g. T1 MRI).
 

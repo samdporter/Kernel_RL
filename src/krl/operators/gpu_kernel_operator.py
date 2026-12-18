@@ -90,6 +90,7 @@ class TorchKernelOperator(BaseKernelOperator):
         self._mask_cpu = None
         self._normalisation_map_gpu = None
         self._normalisation_map_cpu = None
+        self._thresholds = None
         self._cpu_operator = None
         self.max_gpu_batch_slices = max(1, int(max_gpu_batch_slices))
         if mask_chunk_limit_mb is None or mask_chunk_limit_mb <= 0:
@@ -158,6 +159,7 @@ class TorchKernelOperator(BaseKernelOperator):
         self._mask_cpu = None
         self._normalisation_map_gpu = None
         self._normalisation_map_cpu = None
+        self._thresholds = None
 
     def set_anatomical_image(self, image):
         """Override to clear GPU caches when anatomical image changes."""
@@ -396,7 +398,8 @@ class TorchKernelOperator(BaseKernelOperator):
         return weights
 
     def _torch_precompute_anatomical_weight_sum_dense(self, anat_arr, n, sigma_anat,
-                                                      sigma_dist, distance_weighting):
+                                                      sigma_dist, distance_weighting,
+                                                      thresholds=None):
         """
         Per-voxel sum of dense anatomical weights, computed in batches over rows
         and neighbours so the full (s0, s1, s2, n³) weight tensor is never allocated.
@@ -424,8 +427,10 @@ class TorchKernelOperator(BaseKernelOperator):
             batch_sum = torch.zeros(
                 (i_end - i_start, s1, s2), dtype=self.torch_dtype, device=self.device
             )
+            if thresholds is not None:
+                limit, last = thresholds[0][i_start:i_end], thresholds[1][i_start:i_end]
 
-            for di, dj, dk in offsets:
+            for idx, (di, dj, dk) in enumerate(offsets):
                 ii = slice(i_start + half + di, i_end + half + di)
                 jj = slice(half + dj, half + dj + s1)
                 kk = slice(half + dk, half + dk + s2)
@@ -433,6 +438,8 @@ class TorchKernelOperator(BaseKernelOperator):
                 neighbor_anat = anat_padded[ii, jj, kk]
                 diff_an = neighbor_anat - center_anat
                 w = torch.exp(-diff_an * diff_an / sig2_an)
+                if thresholds is not None:
+                    w = w * self._within_threshold(diff_an, limit, last, idx)
 
                 if use_dist:
                     dist_sq = di * di + dj * dj + dk * dk
@@ -452,7 +459,7 @@ class TorchKernelOperator(BaseKernelOperator):
         n = self._validate_neighbourhood(anat.shape)
         self._validate_sigmas()
 
-        if self.parameters["use_mask"]:
+        if self.parameters["use_mask"] and self.parameters["precompute_weights"]:
             # Sparse weights only materialise k neighbours per voxel.
             return self.precompute_anatomical_weights().sum(dim=-1)
 
@@ -464,6 +471,7 @@ class TorchKernelOperator(BaseKernelOperator):
             self.parameters["sigma_anat"],
             self.parameters["sigma_dist"],
             self.parameters["distance_weighting"],
+            self._get_thresholds() if self.parameters["use_mask"] else None,
         )
 
     def _torch_precompute_mask(self, anat_arr, n, k_keep):
@@ -574,9 +582,64 @@ class TorchKernelOperator(BaseKernelOperator):
 
         return mask_indices
 
-    def _require_precomputed_weights(self):
-        if not self.parameters["precompute_weights"]:
-            raise NotImplementedError("precompute_weights=False is only implemented for the numba backend.")
+    # With precompute_weights=False the sparse mask is replaced by each voxel's k-th neighbour feature distance
+    # and window index, as in the numba backend, and the masked kernel runs through the dense per-offset loops.
+
+    def _get_thresholds(self, force_recompute=False):
+        if force_recompute or self._thresholds is None:
+            anat = self._validate_anatomical_image()
+            n = self._validate_neighbourhood(anat.shape)
+            mask_k = self.parameters["mask_k"]
+            k = n ** 3 if mask_k is None else max(1, min(int(mask_k), n ** 3))
+            anat_tensor = torch.from_numpy(np.ascontiguousarray(anat, dtype=self.numpy_dtype)).to(self.device)
+            self._thresholds = self._torch_neighbour_thresholds(anat_tensor, n, k)
+        return self._thresholds
+
+    def _torch_neighbour_thresholds(self, anat_arr, n, k):
+        s0, s1, s2 = anat_arr.shape
+        half = n // 2
+        total = n ** 3
+        anat_padded = self._pad_reflect_inclusive(anat_arr, half)
+        offsets = [
+            (di, dj, dk)
+            for di in range(-half, half + 1)
+            for dj in range(-half, half + 1)
+            for dk in range(-half, half + 1)
+        ]
+
+        limit = torch.empty((s0, s1, s2), dtype=self.torch_dtype, device=self.device)
+        last = torch.empty((s0, s1, s2), dtype=torch.int32, device=self.device)
+        # Distances plus the int64 cumulative tie count.
+        batch_size = self._select_batch_size(s0, s1, s2, total, anat_arr.element_size() + 8)
+
+        for i_start in range(0, s0, batch_size):
+            i_end = min(i_start + batch_size, s0)
+            center_anat = anat_arr[i_start:i_end, :, :]
+            diffs = torch.empty(
+                (i_end - i_start, s1, s2, total), dtype=self.torch_dtype, device=self.device
+            )
+            for idx, (di, dj, dk) in enumerate(offsets):
+                diffs[..., idx] = (
+                    anat_padded[
+                        i_start + half + di:i_end + half + di,
+                        half + dj:half + dj + s1,
+                        half + dk:half + dk + s2,
+                    ]
+                    - center_anat
+                ).abs()
+
+            kth = torch.kthvalue(diffs, k, dim=-1, keepdim=True).values
+            closer = (diffs < kth).sum(dim=-1, keepdim=True)
+            ties_seen = (diffs == kth).cumsum(dim=-1)
+            limit[i_start:i_end] = kth.squeeze(-1)
+            last[i_start:i_end] = (ties_seen < k - closer).sum(dim=-1).to(torch.int32)
+
+        return limit, last
+
+    @staticmethod
+    def _within_threshold(diff_an, limit, last, idx):
+        d = diff_an.abs()
+        return (d < limit) | ((d == limit) & (idx <= last))
 
     def neighbourhood_kernel(self, x, image, num_neighbours, sigma_anat, sigma_dist,
                             sigma_emission, normalize_kernel, use_mask, recalc_mask,
@@ -586,7 +649,6 @@ class TorchKernelOperator(BaseKernelOperator):
 
         This is the main entry point called by direct().
         """
-        self._require_precomputed_weights()
         self._validate_sigma("sigma_anat", sigma_anat)
         if self.device.type == 'cpu':
             if self._cpu_operator is None:
@@ -648,7 +710,7 @@ class TorchKernelOperator(BaseKernelOperator):
         n = num_neighbours
 
         # Use sparse or dense kernel based on masking
-        if use_mask:
+        if use_mask and self.parameters["precompute_weights"]:
             mask_cpu = self._get_mask_cpu(
                 force_recompute=recalc_mask, dtype=self._mask_index_dtype(n)
             )
@@ -679,6 +741,7 @@ class TorchKernelOperator(BaseKernelOperator):
                 normalize_kernel,
                 hybrid,
                 distance_weighting,
+                self._get_thresholds(recalc_mask) if use_mask else None,
             )
 
         # Convert back to numpy
@@ -841,7 +904,8 @@ class TorchKernelOperator(BaseKernelOperator):
 
     def _torch_kernel_forward_dense(self, x_arr, ref_arr, anat_arr, norm_arr, n,
                                     sigma_anat, sigma_dist, sigma_emission,
-                                    normalize, hybrid, distance_weighting):
+                                    normalize, hybrid, distance_weighting,
+                                    thresholds=None):
         """
         Forward kernel computing anatomical weights on-the-fly (dense version, all n³ neighbors).
 
@@ -882,6 +946,8 @@ class TorchKernelOperator(BaseKernelOperator):
 
             if hybrid:
                 c_ref = ref_arr[i_start:i_end, :, :]
+            if thresholds is not None:
+                limit, last = thresholds[0][i_start:i_end], thresholds[1][i_start:i_end]
 
             sumv = sumv_buf[:batch_size_actual]
             wsum = wsum_buf[:batch_size_actual]
@@ -897,6 +963,8 @@ class TorchKernelOperator(BaseKernelOperator):
                 neighbor_anat = anat_padded[ii, jj, kk]
                 diff_an = neighbor_anat - center_anat
                 w = torch.exp(-diff_an * diff_an / sig2_an)
+                if thresholds is not None:
+                    w = w * self._within_threshold(diff_an, limit, last, idx)
 
                 if use_dist:
                     dist_sq = (di * di + dj * dj + dk * dk)
@@ -927,7 +995,6 @@ class TorchKernelOperator(BaseKernelOperator):
         """
         Adjoint operator (GPU implementation).
         """
-        self._require_precomputed_weights()
         self._validate_inputs(x)
         if self.device.type == 'cpu':
             if self._cpu_operator is None:
@@ -995,7 +1062,7 @@ class TorchKernelOperator(BaseKernelOperator):
             ref_tensor = x_tensor
 
         # Use sparse or dense adjoint based on masking
-        if p["use_mask"]:
+        if p["use_mask"] and p["precompute_weights"]:
             mask_cpu = self._get_mask_cpu(dtype=self._mask_index_dtype(n))
             res_tensor = self._torch_adjoint_sparse(
                 x_tensor,
@@ -1022,6 +1089,7 @@ class TorchKernelOperator(BaseKernelOperator):
                 p["sigma_emission"],
                 p["hybrid"],
                 p["distance_weighting"],
+                self._get_thresholds() if p["use_mask"] else None,
             )
 
         # Convert back to numpy
@@ -1114,7 +1182,7 @@ class TorchKernelOperator(BaseKernelOperator):
 
     def _torch_adjoint_dense(self, x_arr, ref_arr, anat_arr, norm_arr,
                              n, sigma_anat, sigma_dist, sigma_emission,
-                             hybrid, distance_weighting):
+                             hybrid, distance_weighting, thresholds=None):
         """
         Adjoint kernel computing anatomical weights on-the-fly (dense version).
         """
@@ -1152,8 +1220,10 @@ class TorchKernelOperator(BaseKernelOperator):
 
             if hybrid:
                 c_ref = ref_arr[i_start:i_end, :, :]
+            if thresholds is not None:
+                limit, last = thresholds[0][i_start:i_end], thresholds[1][i_start:i_end]
 
-            for di, dj, dk in offsets:
+            for idx, (di, dj, dk) in enumerate(offsets):
                 i_indices = self._reflect_indices(i_base + di, s0)
                 j_indices = self._reflect_indices(j_base + dj, s1)
                 k_indices = self._reflect_indices(k_base + dk, s2)
@@ -1161,6 +1231,8 @@ class TorchKernelOperator(BaseKernelOperator):
                 neighbor_anat = anat_arr[i_indices, j_indices, k_indices]
                 diff_an = neighbor_anat - center_anat
                 w = torch.exp(-diff_an * diff_an / sig2_an)
+                if thresholds is not None:
+                    w = w * self._within_threshold(diff_an, limit, last, idx)
 
                 if use_dist:
                     dist_sq = (di * di + dj * dj + dk * dk)
@@ -1193,6 +1265,7 @@ class TorchKernelOperator(BaseKernelOperator):
             self._mask_cpu = None
             self._normalisation_map_gpu = None
             self._normalisation_map_cpu = None
+            self._thresholds = None
 
         if TORCH_AVAILABLE and torch is not None and torch.cuda.is_available():
             torch.cuda.empty_cache()

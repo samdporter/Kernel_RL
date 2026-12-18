@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `precompute_weights=False` kernel parameter (numba backend): the kernel weights are computed on every application
+- `precompute_weights=False` kernel parameter (numba and torch backends): the kernel weights are computed on every application
   instead of being stored, so memory no longer grows with the number of neighbours (`mask_k`). Neighbour ties are
   broken by window position, so exactly `mask_k` neighbours are kept. The default (`True`) is unchanged.
 
