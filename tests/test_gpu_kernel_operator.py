@@ -1579,3 +1579,12 @@ class TestAutoBackendSelection:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_torch_backend_rejects_on_the_fly_weights():
+    geometry = ImageGeometry(voxel_num_x=6, voxel_num_y=5, voxel_num_z=4)
+    image = geometry.allocate(1.0)
+    op = get_kernel_operator(geometry, backend="torch", device="cpu", precompute_weights=False)
+    op.set_anatomical_image(image)
+    with pytest.raises(NotImplementedError):
+        op.direct(image)

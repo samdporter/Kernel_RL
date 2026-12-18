@@ -18,6 +18,7 @@ DEFAULT_PARAMETERS = {
     "recalc_mask": False,
     "distance_weighting": False,
     "hybrid": False,
+    "precompute_weights": True,
 }
 
 
@@ -101,10 +102,12 @@ class BaseKernelOperator(LinearOperator):
         self.frozen_emission_kernel = None
         self._normalisation_map = None
         self._anatomical_weights: np.ndarray | None = None
+        self._neighbour_thresholds = None
 
     def _invalidate_derived_state(self):
         self.mask = None
         self._anatomical_weights = None
+        self._neighbour_thresholds = None
         self._normalisation_map = None
         self.set_norm(None)
 
@@ -387,6 +390,8 @@ class KernelOperator(BaseKernelOperator):
         distance_weighting,
         hybrid,
     ):
+        if not self.parameters["precompute_weights"]:
+            return self._direct_on_the_fly(x)
         arr = get_array(image)
         x_arr = get_array(x)
         ref_arr = self._update_hybrid_reference(x_arr) if hybrid else x_arr
@@ -438,6 +443,8 @@ class KernelOperator(BaseKernelOperator):
 
     def adjoint(self, x, out=None):
         self._validate_inputs(x)
+        if not self.parameters["precompute_weights"]:
+            return self._adjoint_on_the_fly(x, out)
         x_arr = get_array(x)
         p = self.parameters
         if p["normalize_kernel"]:
@@ -483,6 +490,172 @@ class KernelOperator(BaseKernelOperator):
             return img
         out.fill(res)
         return out
+
+
+    # With precompute_weights=False the weights are computed on every application instead of being stored, so
+    # memory does not grow with the number of neighbours. Each voxel keeps only the feature distance of its k-th
+    # neighbour and that neighbour's position in the window (ties broken by position, as a stable sort would).
+
+    def _on_the_fly_setup(self):
+        if self._neighbour_thresholds is None:
+            p = self.parameters
+            n = p["num_neighbours"]
+            k = n**3 if not p["use_mask"] or p["mask_k"] is None else max(1, min(int(p["mask_k"]), n**3))
+            anat = _pad_symmetric(get_array(self.anatomical_image), n // 2)
+            distance = np.ones(n**3)
+            if p["distance_weighting"]:
+                offsets = np.indices((n, n, n)).reshape(3, -1) - n // 2
+                distance = np.exp(-(offsets**2).sum(0) / (2.0 * p["sigma_dist"] ** 2))
+            self._neighbour_thresholds = (anat, *_nb_neighbour_thresholds(anat, n, k), distance)
+        return self._neighbour_thresholds
+
+    def _on_the_fly_args(self, ref_arr):
+        p = self.parameters
+        n = p["num_neighbours"]
+        anat, limit, last, distance = self._on_the_fly_setup()
+        if p["hybrid"]:
+            ref, inv_f = _pad_symmetric(ref_arr, n // 2), 0.5 / p["sigma_emission"] ** 2
+        else:
+            ref, inv_f = anat, 0.0
+        return anat, ref, limit, last, distance, n, 0.5 / p["sigma_anat"] ** 2, inv_f
+
+    def _direct_on_the_fly(self, x):
+        p = self.parameters
+        x_arr = get_array(x)
+        ref_arr = self._update_hybrid_reference(x_arr) if p["hybrid"] else None
+        res, norm = _nb_kernel_on_the_fly(
+            _pad_symmetric(x_arr, p["num_neighbours"] // 2), *self._on_the_fly_args(ref_arr), p["normalize_kernel"]
+        )
+        self._normalisation_map = norm if p["normalize_kernel"] else None
+        out = x.clone()
+        out.fill(res)
+        return out
+
+    def _adjoint_on_the_fly(self, x, out=None):
+        p = self.parameters
+        x_arr = np.asarray(get_array(x), dtype=np.float64)
+        if p["normalize_kernel"]:
+            self._ensure_normalisation_map(x)
+            norm = self._normalisation_map
+            x_arr = np.where(norm > 1e-12, x_arr / np.where(norm > 1e-12, norm, 1.0), 0.0)
+        ref_arr = self._get_hybrid_reference() if p["hybrid"] else None
+        res = _fold_symmetric(
+            _nb_adjoint_on_the_fly(x_arr, *self._on_the_fly_args(ref_arr)), p["num_neighbours"] // 2
+        )
+        img = x.clone()
+        img.fill(res)
+        if out is None:
+            return img
+        out.fill(res)
+        return out
+
+
+def _pad_symmetric(arr, half):
+    return np.pad(np.asarray(arr, dtype=np.float64), half, mode="symmetric")
+
+
+def _fold_symmetric(arr, half):
+    """Adjoint of ``_pad_symmetric``: add each mirrored border back onto the voxels it copies."""
+    if half == 0:
+        return arr
+    for axis in range(3):
+        arr = np.moveaxis(arr, axis, 0)
+        core = arr[half:-half].copy()
+        core[:half] += arr[:half][::-1]
+        core[-half:] += arr[-half:][::-1]
+        arr = np.moveaxis(core, 0, axis)
+    return arr
+
+
+@numba.njit(cache=True, parallel=True)
+def _nb_neighbour_thresholds(padded, n, k):
+    """Feature distance of each voxel's k-th nearest neighbour, and that neighbour's index in the window."""
+    half = n // 2
+    s0, s1, s2 = padded.shape[0] - 2 * half, padded.shape[1] - 2 * half, padded.shape[2] - 2 * half
+    limit = np.empty((s0, s1, s2), dtype=np.float64)
+    last = np.empty((s0, s1, s2), dtype=np.int32)
+    for i in numba.prange(s0):
+        diffs = np.empty(n**3, dtype=np.float64)
+        for j in range(s1):
+            for k_vox in range(s2):
+                centre = padded[i + half, j + half, k_vox + half]
+                m = 0
+                for a in range(i, i + n):
+                    for b in range(j, j + n):
+                        for c in range(k_vox, k_vox + n):
+                            diffs[m] = abs(padded[a, b, c] - centre)
+                            m += 1
+                kth = np.partition(diffs.copy(), k - 1)[k - 1]
+                remaining = k
+                for m in range(n**3):
+                    if diffs[m] < kth:
+                        remaining -= 1
+                for m in range(n**3):
+                    if diffs[m] == kth:
+                        remaining -= 1
+                        if remaining == 0:
+                            break
+                limit[i, j, k_vox] = kth
+                last[i, j, k_vox] = m
+    return limit, last
+
+
+@numba.njit(cache=True, parallel=True)
+def _nb_kernel_on_the_fly(x, anat, ref, limit, last, distance, n, inv_a, inv_f, normalize):
+    """Forward kernel; x, anat and ref are padded by n // 2. inv_f = 0 gives the anatomical kernel."""
+    half = n // 2
+    s0, s1, s2 = limit.shape
+    out = np.empty((s0, s1, s2), dtype=np.float64)
+    norm = np.ones((s0, s1, s2), dtype=np.float64)
+    for i in numba.prange(s0):
+        for j in range(s1):
+            for k_vox in range(s2):
+                centre = anat[i + half, j + half, k_vox + half]
+                ref_centre = ref[i + half, j + half, k_vox + half]
+                kth, cut = limit[i, j, k_vox], last[i, j, k_vox]
+                total = 0.0
+                weights = 0.0
+                m = 0
+                for a in range(i, i + n):
+                    for b in range(j, j + n):
+                        for c in range(k_vox, k_vox + n):
+                            d = abs(anat[a, b, c] - centre)
+                            if d < kth or (d == kth and m <= cut):
+                                e = ref[a, b, c] - ref_centre
+                                w = distance[m] * np.exp(-(inv_a * d * d + inv_f * e * e))
+                                total += w * x[a, b, c]
+                                weights += w
+                            m += 1
+                if normalize and weights > 1e-12:
+                    total /= weights
+                    norm[i, j, k_vox] = weights
+                out[i, j, k_vox] = total
+    return out, norm
+
+
+@numba.njit(cache=True, parallel=True)
+def _nb_adjoint_on_the_fly(y, anat, ref, limit, last, distance, n, inv_a, inv_f):
+    """Adjoint kernel, gathered onto the padded grid; y must already be divided by the row sums."""
+    half = n // 2
+    p0, p1, p2 = anat.shape
+    s0, s1, s2 = limit.shape
+    out = np.empty((p0, p1, p2), dtype=np.float64)
+    for a in numba.prange(p0):
+        for b in range(p1):
+            for c in range(p2):
+                target, ref_target = anat[a, b, c], ref[a, b, c]
+                total = 0.0
+                for i in range(max(0, a - 2 * half), min(s0, a + 1)):
+                    for j in range(max(0, b - 2 * half), min(s1, b + 1)):
+                        for k_vox in range(max(0, c - 2 * half), min(s2, c + 1)):
+                            d = abs(target - anat[i + half, j + half, k_vox + half])
+                            m = ((a - i) * n + (b - j)) * n + (c - k_vox)
+                            kth = limit[i, j, k_vox]
+                            if d < kth or (d == kth and m <= last[i, j, k_vox]):
+                                e = ref_target - ref[i + half, j + half, k_vox + half]
+                                total += y[i, j, k_vox] * distance[m] * np.exp(-(inv_a * d * d + inv_f * e * e))
+                out[a, b, c] = total
+    return out
 
 
 @numba.njit(cache=True, parallel=True, fastmath=True)

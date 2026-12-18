@@ -574,6 +574,10 @@ class TorchKernelOperator(BaseKernelOperator):
 
         return mask_indices
 
+    def _require_precomputed_weights(self):
+        if not self.parameters["precompute_weights"]:
+            raise NotImplementedError("precompute_weights=False is only implemented for the numba backend.")
+
     def neighbourhood_kernel(self, x, image, num_neighbours, sigma_anat, sigma_dist,
                             sigma_emission, normalize_kernel, use_mask, recalc_mask,
                             distance_weighting, hybrid):
@@ -582,6 +586,7 @@ class TorchKernelOperator(BaseKernelOperator):
 
         This is the main entry point called by direct().
         """
+        self._require_precomputed_weights()
         self._validate_sigma("sigma_anat", sigma_anat)
         if self.device.type == 'cpu':
             if self._cpu_operator is None:
@@ -922,6 +927,7 @@ class TorchKernelOperator(BaseKernelOperator):
         """
         Adjoint operator (GPU implementation).
         """
+        self._require_precomputed_weights()
         self._validate_inputs(x)
         if self.device.type == 'cpu':
             if self._cpu_operator is None:
