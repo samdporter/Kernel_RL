@@ -30,6 +30,28 @@ def _numba_convolve_3d(x, psf):
     return out
 
 
+@numba.jit(nopython=True, parallel=True)
+def _numba_convolve_axis0(x, kernel):
+    """Zero-padded 1-D convolution along the first axis."""
+    n = x.shape[0]
+    r = len(kernel) // 2
+    out = np.zeros_like(x)
+    for i in numba.prange(n):
+        for t in range(len(kernel)):
+            s = i + t - r
+            if 0 <= s < n:
+                out[i] += kernel[len(kernel) - 1 - t] * x[s]
+    return out
+
+
+def _numba_convolve_separable(x, kernels):
+    """3-D convolution with the outer product of three 1-D kernels, one pass per axis."""
+    out = np.ascontiguousarray(x)
+    for axis, kernel in enumerate(kernels):
+        out = np.ascontiguousarray(np.moveaxis(_numba_convolve_axis0(np.moveaxis(out, axis, 0), kernel), 0, axis))
+    return out
+
+
 class GaussianBlurringOperator(LinearOperator):
     """Gaussian blurring of a single-channel 3-D volume.
 
@@ -68,6 +90,9 @@ class GaussianBlurringOperator(LinearOperator):
         ])
         self.sigma = sigma / voxel_sizes
         self.psf = self._make_psf(self.sigma)
+        # The Gaussian is separable, so the numba backend convolves one axis at a time with the PSF's marginals,
+        # which equals the 3-D convolution up to rounding.
+        self.psf_1d = tuple(self.psf.sum(axis=tuple(a for a in range(3) if a != axis)) for axis in range(3))
         # choose backend
         if backend == 'auto':
             if platform.system() == 'Darwin':
@@ -145,7 +170,7 @@ class GaussianBlurringOperator(LinearOperator):
             del t
             self.clear_gpu()
         elif self.backend == 'numba':
-            blurred = _numba_convolve_3d(arr, self.psf)
+            blurred = _numba_convolve_separable(arr, self.psf_1d)
         else:  # scipy
             from scipy.ndimage import convolve
             blurred = convolve(arr, self.psf, mode='constant', cval=0.0)
@@ -169,8 +194,7 @@ class GaussianBlurringOperator(LinearOperator):
             self.clear_gpu()
         elif self.backend == 'numba':
             # Flip the PSF for cross-correlation (adjoint)
-            psf_flipped = self.psf[::-1, ::-1, ::-1]
-            result = _numba_convolve_3d(arr, psf_flipped)
+            result = _numba_convolve_separable(arr, tuple(k[::-1].copy() for k in self.psf_1d))
         else:
             from scipy.ndimage import correlate
             result = correlate(arr, self.psf, mode='constant', cval=0.0)

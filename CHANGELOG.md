@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of being stored, so memory no longer grows with the number of neighbours (`mask_k`). Neighbour ties are
   broken by window position, so exactly `mask_k` neighbours are kept. The default (`True`) is unchanged.
 
+### Changed
+- The numba Gaussian blur convolves one axis at a time instead of with the full 3-D PSF. Results are the same up to
+  rounding, and it is much faster for wide PSFs.
+
 ## [0.4.2] - 2026-10-13
 
 ### Fixed

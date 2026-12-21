@@ -257,3 +257,26 @@ def test_three_dimensional_image_still_works(geometry):
     result = operator.direct(image).as_array()
     assert result.shape == geometry.shape
     assert np.all(np.isfinite(result))
+
+
+@pytest.mark.parametrize("dtype, rtol", [(np.float32, 1e-5), (np.float64, 1e-12)])
+@pytest.mark.parametrize("shape, sigma", [
+    ((12, 14, 16), (1.0, 1.0, 1.0)),
+    ((12, 14, 16), (0.6, 1.3, 2.1)),
+    ((3, 14, 5), (2.0, 1.0, 2.5)),  # PSF wider than the volume
+])
+def test_separable_numba_blur_matches_3d_convolution(shape, sigma, dtype, rtol):
+    from krl.operators.blurring import (
+        GaussianBlurringOperator,
+        _numba_convolve_3d,
+        _numba_convolve_separable,
+    )
+
+    psf = GaussianBlurringOperator._make_psf(sigma)
+    kernels = tuple(psf.sum(axis=tuple(a for a in range(3) if a != axis)) for axis in range(3))
+    data = np.random.default_rng(0).random(shape).astype(dtype)
+
+    result = _numba_convolve_separable(data, kernels)
+
+    assert result.dtype == dtype
+    np.testing.assert_allclose(result, _numba_convolve_3d(data, psf), rtol=rtol)
