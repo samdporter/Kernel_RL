@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-24
 
 ### Added
 - `precompute_weights=False` kernel parameter (numba and torch backends): the kernel weights are computed on every application
@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The numba Gaussian blur convolves one axis at a time instead of with the full 3-D PSF. Results are the same up to
   rounding, and it is much faster for wide PSFs.
+
+### Fixed
+- `GaussianBlurringOperator` now maps physical `sigma` `(z, y, x)` and voxel
+  spacing onto `domain_geometry.dimension_labels` instead of assuming fixed
+  `(z, y, x)` storage order, fixing silently swapped blur widths on reordered
+  CIL volumes across all backends (`numba`, `torch`, `scipy`). Non-3-D
+  geometries and inputs/outputs whose `dimension_labels` do not match the
+  operator's geometry are now rejected with `ValueError`.
 
 ## [0.4.2] - 2026-10-13
 

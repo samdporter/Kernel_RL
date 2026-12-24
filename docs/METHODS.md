@@ -30,8 +30,11 @@ operator it becomes `blur ∘ kernel`, which is KRL). The reported objective
 The Gaussian blur operator zero-pads at the volume boundary on all three
 backends (`numba`, `torch`, `scipy`), so they share a common zero-padding
 boundary condition — numerical results still depend on the backend's
-computational dtype. (Kernel neighbourhoods are separate: they are extended by
-mirror reflection, see below.)
+computational dtype. `sigma` is specified in physical `(z, y, x)` order and
+mapped onto `domain_geometry.dimension_labels`, so reordered CIL volumes are
+blurred accurately; inputs and `out` buffers with mismatched
+`dimension_labels` raise `ValueError`. (Kernel neighbourhoods are separate:
+they are extended by mirror reflection, see below.)
 
 More iterations sharpen the reconstruction and also amplify noise; choose the
 iteration count with a callback (for example `NRMSECallback` against a phantom).

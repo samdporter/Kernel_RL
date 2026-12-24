@@ -1,3 +1,6 @@
+from itertools import permutations
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from cil.framework import ImageGeometry
@@ -224,10 +227,16 @@ def test_multichannel_geometry_rejected_at_construction():
         GaussianBlurringOperator((1.0, 1.0, 1.0), geometry, backend="numba")
 
 
-def test_two_dimensional_input_raises_clear_error():
+def test_two_dimensional_geometry_rejected_at_construction():
     geometry = ImageGeometry(voxel_num_x=5, voxel_num_y=5)
+    with pytest.raises(ValueError, match="single-channel 3-D volumes"):
+        GaussianBlurringOperator((1.0, 1.0, 1.0), geometry, backend="numba")
+
+
+def test_two_dimensional_input_raises_clear_error(geometry):
     operator = GaussianBlurringOperator((1.0, 1.0, 1.0), geometry, backend="numba")
-    image = make_image(geometry, np.ones(geometry.shape))
+    two_d_geometry = ImageGeometry(voxel_num_x=5, voxel_num_y=5)
+    image = make_image(two_d_geometry, np.ones(two_d_geometry.shape))
 
     with pytest.raises(ValueError, match="single-channel 3-D volumes"):
         operator.direct(image)
@@ -280,3 +289,138 @@ def test_separable_numba_blur_matches_3d_convolution(shape, sigma, dtype, rtol):
 
     assert result.dtype == dtype
     np.testing.assert_allclose(result, _numba_convolve_3d(data, psf), rtol=rtol)
+
+
+CANONICAL_LABELS = ("vertical", "horizontal_y", "horizontal_x")
+ALL_LABEL_PERMUTATIONS = list(permutations(CANONICAL_LABELS))
+
+
+@pytest.mark.parametrize("backend", CPU_BACKENDS)
+@pytest.mark.parametrize("method", ["direct", "adjoint"])
+def test_reordered_impulse_preserves_physical_blur_widths(backend, method):
+    geometry = ImageGeometry(
+        voxel_num_x=15,
+        voxel_num_y=15,
+        voxel_num_z=15,
+        voxel_size_x=1.0,
+        voxel_size_y=1.0,
+        voxel_size_z=1.0,
+        dtype=np.float64,
+    )
+    sigma = (0.5, 1.0, 2.0)
+    impulse = geometry.allocate(0.0)
+    impulse.array[7, 7, 7] = 1.0
+
+    canon_op = GaussianBlurringOperator(sigma, impulse.geometry, backend=backend)
+    canon_arr = getattr(canon_op, method)(impulse).as_array()
+
+    reordered = impulse.copy()
+    reordered.reorder(("horizontal_x", "horizontal_y", "vertical"))
+    reord_op = GaussianBlurringOperator(sigma, reordered.geometry, backend=backend)
+    out_reord = getattr(reord_op, method)(reordered)
+    out_reord.reorder(CANONICAL_LABELS)
+    reord_arr = out_reord.as_array()
+
+    np.testing.assert_allclose(reord_arr, canon_arr, atol=1e-10, rtol=1e-10)
+    x_ratio = reord_arr[7, 7, 8] / reord_arr[7, 7, 7]
+    expected_x_ratio = np.exp(-0.5 / (2.0**2))
+    assert np.isclose(x_ratio, expected_x_ratio, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("backend", CPU_BACKENDS)
+@pytest.mark.parametrize("sigma", [(0.6, 1.3, 4.0), (1.5, 1.5, 1.5)])
+@pytest.mark.parametrize("order", ALL_LABEL_PERMUTATIONS)
+def test_all_dimension_label_permutations_match_canonical(backend, sigma, order):
+    geometry = ImageGeometry(
+        voxel_num_x=9,
+        voxel_num_y=11,
+        voxel_num_z=13,
+        voxel_size_x=2.5,
+        voxel_size_y=1.0,
+        voxel_size_z=0.5,
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(42)
+    data = rng.normal(size=geometry.shape)
+    image = make_image(geometry, data)
+
+    canon_op = GaussianBlurringOperator(sigma, image.geometry, backend=backend)
+
+    reordered = image.copy()
+    reordered.reorder(order)
+    reord_op = GaussianBlurringOperator(sigma, reordered.geometry, backend=backend)
+
+    for method in ("direct", "adjoint"):
+        expected = getattr(canon_op, method)(image).as_array()
+        result = getattr(reord_op, method)(reordered)
+        result.reorder(CANONICAL_LABELS)
+        np.testing.assert_allclose(result.as_array(), expected, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("backend", CPU_BACKENDS)
+def test_adjointness_on_reordered_geometry(backend):
+    geometry = ImageGeometry(
+        voxel_num_x=9,
+        voxel_num_y=11,
+        voxel_num_z=13,
+        voxel_size_x=2.5,
+        voxel_size_y=1.0,
+        voxel_size_z=0.5,
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(7)
+    x = make_image(geometry, rng.normal(size=geometry.shape))
+    y = make_image(geometry, rng.normal(size=geometry.shape))
+    x.reorder(("horizontal_x", "vertical", "horizontal_y"))
+    y.reorder(("horizontal_x", "vertical", "horizontal_y"))
+
+    op = GaussianBlurringOperator((0.6, 1.3, 4.0), x.geometry, backend=backend)
+    forward = op.direct(x).as_array()
+    adjoint = op.adjoint(y).as_array()
+
+    dot_forward = float(np.sum(forward * y.as_array()))
+    dot_adjoint = float(np.sum(x.as_array() * adjoint))
+    assert np.isclose(dot_forward, dot_adjoint, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("method", ["direct", "adjoint"])
+def test_mismatched_dimension_labels_rejected(method):
+    geometry = make_geometry((7, 9, 11), dtype=np.float64)
+    operator = GaussianBlurringOperator((0.6, 1.1, 1.8), geometry, backend="scipy")
+    rng = np.random.default_rng(9)
+    canonical = make_image(geometry, rng.normal(size=geometry.shape))
+    reordered = canonical.copy()
+    reordered.reorder(("horizontal_x", "horizontal_y", "vertical"))
+
+    with pytest.raises(ValueError, match="dimension_labels"):
+        getattr(operator, method)(reordered)
+
+    with pytest.raises(ValueError, match="dimension_labels"):
+        getattr(operator, method)(canonical, out=reordered)
+
+
+@pytest.mark.parametrize("bad_size", [0.0, -1.0, np.nan, np.inf])
+def test_invalid_voxel_size_rejected_at_construction(bad_size):
+    geometry = ImageGeometry(
+        voxel_num_x=5,
+        voxel_num_y=5,
+        voxel_num_z=5,
+        voxel_size_x=bad_size,
+        voxel_size_y=1.0,
+        voxel_size_z=1.0,
+        dtype=np.float64,
+    )
+    with pytest.raises(ValueError, match="voxel sizes"):
+        GaussianBlurringOperator((1.0, 1.0, 1.0), geometry, backend="scipy")
+
+
+def test_invalid_duplicate_dimension_labels_rejected_at_construction():
+    stub_geometry = SimpleNamespace(
+        channels=1,
+        voxel_size_x=1.0,
+        voxel_size_y=1.0,
+        voxel_size_z=1.0,
+        dimension_labels=("vertical", "vertical", "horizontal_x"),
+    )
+    with pytest.raises(ValueError, match="dimension_labels"):
+        GaussianBlurringOperator((1.0, 1.0, 1.0), stub_geometry, backend="scipy")

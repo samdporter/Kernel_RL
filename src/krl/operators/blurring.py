@@ -7,6 +7,16 @@ import numpy as np
 from cil.optimisation.operators import LinearOperator
 
 _BACKENDS = ("auto", "torch", "numba", "scipy")
+_CANONICAL_SPATIAL_LABELS = ("vertical", "horizontal_y", "horizontal_x")
+_SPATIAL_LABEL_SET = frozenset(_CANONICAL_SPATIAL_LABELS)
+
+
+def _normalise_dimension_labels(geometry):
+    """Return lowercased dimension label strings, or None if unavailable."""
+    labels = getattr(geometry, "dimension_labels", None)
+    if labels is None:
+        return None
+    return tuple(str(getattr(label, "value", label)).lower() for label in labels)
 
 
 @numba.jit(nopython=True, parallel=True)
@@ -55,6 +65,15 @@ def _numba_convolve_separable(x, kernels):
 class GaussianBlurringOperator(LinearOperator):
     """Gaussian blurring of a single-channel 3-D volume.
 
+    ``sigma`` is a 3-tuple ``(sigma_z, sigma_y, sigma_x)`` in physical units
+    along ``('vertical', 'horizontal_y', 'horizontal_x')``. Both ``sigma`` and
+    voxel spacing are mapped onto ``domain_geometry.dimension_labels``, so any
+    3-D spatial axis permutation (for example after ``ImageData.reorder(...)``)
+    is handled accurately across all backends ('numba', 'torch', 'scipy').
+    Inputs and ``out`` buffers whose ``geometry.dimension_labels`` do not
+    match the operator's ``domain_geometry.dimension_labels`` raise
+    ``ValueError``.
+
     All backends ('numba', 'torch', 'scipy') use the same boundary condition:
     the volume is extended by zeros outside its domain (zero-padding), so
     blurred values are attenuated near the faces, edges and corners. This
@@ -80,15 +99,41 @@ class GaussianBlurringOperator(LinearOperator):
                 "GaussianBlurringOperator only supports single-channel 3-D volumes; "
                 f"the geometry has {domain_geometry.channels} channels."
             )
+        labels = _normalise_dimension_labels(domain_geometry)
+        if labels is None:
+            labels = _CANONICAL_SPATIAL_LABELS
+        elif len(labels) != 3 or frozenset(labels) != _SPATIAL_LABEL_SET:
+            raise ValueError(
+                "GaussianBlurringOperator only supports single-channel 3-D volumes "
+                "with spatial dimension_labels ('vertical', 'horizontal_y', 'horizontal_x'); "
+                f"got {labels}."
+            )
+
+        physical_sigma = {
+            "vertical": sigma[0],
+            "horizontal_y": sigma[1],
+            "horizontal_x": sigma[2],
+        }
+        physical_voxel_size = {
+            "vertical": domain_geometry.voxel_size_z,
+            "horizontal_y": domain_geometry.voxel_size_y,
+            "horizontal_x": domain_geometry.voxel_size_x,
+        }
+        sigma_ordered = np.array(
+            [physical_sigma[label] for label in labels], dtype=np.float64
+        )
+        voxel_sizes = np.array(
+            [physical_voxel_size[label] for label in labels], dtype=np.float64
+        )
+        if not np.all(np.isfinite(voxel_sizes)) or np.any(voxel_sizes <= 0.0):
+            raise ValueError(
+                "domain_geometry voxel sizes must be positive finite values."
+            )
 
         super().__init__(domain_geometry=domain_geometry,
                          range_geometry=domain_geometry)
-        voxel_sizes = np.array([
-            domain_geometry.voxel_size_z,
-            domain_geometry.voxel_size_y,
-            domain_geometry.voxel_size_x,
-        ])
-        self.sigma = sigma / voxel_sizes
+        self._dimension_labels = labels
+        self.sigma = sigma_ordered / voxel_sizes
         self.psf = self._make_psf(self.sigma)
         # The Gaussian is separable, so the numba backend convolves one axis at a time with the PSF's marginals,
         # which equals the 3-D convolution up to rounding.
@@ -142,23 +187,41 @@ class GaussianBlurringOperator(LinearOperator):
         psf = np.exp(-0.5*d2)
         return psf/psf.sum()
 
-    @staticmethod
-    def _as_volume(x):
+    def _as_volume(self, x):
         arr = x.as_array()
         if arr.ndim != 3:
             raise ValueError(
                 "GaussianBlurringOperator only supports single-channel 3-D volumes."
             )
-        channels = getattr(getattr(x, "geometry", None), "channels", 1)
+        geom = getattr(x, "geometry", None)
+        channels = getattr(geom, "channels", 1)
         if channels != 1:
             raise ValueError(
                 "GaussianBlurringOperator only supports single-channel 3-D volumes; "
                 f"the image geometry has {channels} channels."
             )
+        x_labels = _normalise_dimension_labels(geom) if geom is not None else None
+        if x_labels is not None and x_labels != self._dimension_labels:
+            raise ValueError(
+                f"Input image dimension_labels {x_labels} do not match operator "
+                f"domain_geometry dimension_labels {self._dimension_labels}."
+            )
         return arr
+
+    def _validate_out(self, out):
+        if out is None:
+            return
+        out_geom = getattr(out, "geometry", None)
+        out_labels = _normalise_dimension_labels(out_geom) if out_geom is not None else None
+        if out_labels is not None and out_labels != self._dimension_labels:
+            raise ValueError(
+                f"Output image dimension_labels {out_labels} do not match operator "
+                f"range_geometry dimension_labels {self._dimension_labels}."
+            )
 
     def direct(self, x, out=None):
         arr = self._as_volume(x)
+        self._validate_out(out)
         if   self.backend == 'torch':
             F = self.torch.nn.functional
             t = self.torch.tensor(arr, dtype=self.torch.float32
@@ -181,6 +244,7 @@ class GaussianBlurringOperator(LinearOperator):
 
     def adjoint(self, x, out=None):
         arr = self._as_volume(x)
+        self._validate_out(out)
         if   self.backend == 'torch':
             F = self.torch.nn.functional
             t = self.torch.tensor(arr, dtype=self.torch.float32
